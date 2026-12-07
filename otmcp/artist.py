@@ -99,7 +99,45 @@ def _ref(scene: str) -> dict | None:
     return S._load_state(scene).get("artist", {}).get("reference")
 
 
-def _look(scene: str, frame: int, mode: str, box=None, note: str = "") -> list:
+def _anchor_shapes(scene: str, shapes: list[dict]) -> list[dict]:
+    """Shapes with "anchor": "B3" | "B3:C4" are authored in 0..1 units inside that grid cell/range."""
+    c = _ctx(scene, "anchor")
+    W, H = c.doc.camera_res()
+    out = []
+    for s in shapes:
+        s = dict(s)
+        a = s.pop("anchor", None)
+        if a:
+            x0, y0, x1, y1 = dk.anchor_cell(a, W, H)
+            sw, sh = x1 - x0, y1 - y0
+            f = lambda x, y: (x0 + x * sw, y0 + y * sh)
+            t = s.get("type")
+            if t == "svgpath":
+                s["d"] = dk.map_path(s["d"], f)
+            elif t in ("ellipse", "circle", "rect", "text"):
+                s["x"], s["y"] = f(s["x"], s["y"])
+                for k, m in (("rx", sw), ("ry", sh), ("w", sw), ("h", sh), ("r", (sw + sh) / 2)):
+                    if k in s:
+                        s[k] = s[k] * m
+            if "points" in s:
+                s["points"] = [[*f(p[0], p[1]), *p[2:]] for p in s["points"]]
+        out.append(s)
+    return out
+
+
+def _id_items(scene: str, frame: int) -> list[tuple[str, tuple]]:
+    st = S._load_state(scene)
+    items = []
+    for name, L in st["layers"].items():
+        for i, sh in enumerate(L.get("drawings", {}).get(str(frame)) or []):
+            try:
+                items.append((f"{name}#{i}", _bbox(sh)))
+            except Exception:
+                pass
+    return items
+
+
+def _look(scene: str, frame: int, mode: str, box=None, note: str = "", grid: bool = False, ids: bool = False) -> list:
     img = _composite(scene, frame)
     ref = _ref(scene)
     info = {"note": note} if note else {}
@@ -112,7 +150,13 @@ def _look(scene: str, frame: int, mode: str, box=None, note: str = "") -> list:
         img = dk.overlay_reference(img, ref["path"], ref.get("opacity", 0.4))
     elif mode == "split" and ref:
         img = dk.overlay_reference(img, ref["path"], mode="split")
+    if ids:
+        img = dk.overlay_ids(img, _id_items(scene, frame))
+    if grid:
+        img = dk.overlay_grid(img)
     if box:
+        if isinstance(box, str):
+            box = dk.anchor_cell(box, img.shape[1], img.shape[0])
         img, used = dk.crop_zoom(img, box)
         info["crop"] = used
     return [json.dumps(info), _image(img)]
@@ -160,18 +204,22 @@ def set_blend(scene: str, layer: str, blend: str = "normal", clip_to: str | None
 
 
 @S.tool
-def composite_view(scene: str, frame: int = 1, mode: str = "full", box: list[float] | None = None) -> list:
+def composite_view(scene: str, frame: int = 1, mode: str = "full", box: list[float] | str | None = None,
+                   grid: bool = False, ids: bool = False) -> list:
     """See the frame as the layer composite (blend modes + clipping masks). mode: full | onion (reference over)
     | split (left drawing, right reference) | diff (heat-map vs reference, similarity, 5 worst cells to fix).
-    box=[x0,y0,x1,y1] crops and zooms."""
-    return _look(scene, frame, mode, box)
+    box=[x0,y0,x1,y1] or an anchor cell/range ("B2:C4") crops and zooms. grid=true overlays the 6x8 anchor grid
+    (A1..H6); ids=true tags every stored shape as layer#index with its box (review image and program together)."""
+    return _look(scene, frame, mode, box, grid=grid, ids=ids)
 
 
 @S.tool
 def draw_and_look(scene: str, layer: str, frame: int, shapes: list[dict], force: bool = False,
                   view: str = "zoom") -> list:
     """draw() + an immediate look: returns the composite zoomed on the shapes just drawn (onion with the
-    reference if one is set). view: zoom | full | diff | none."""
+    reference if one is set). view: zoom | full | diff | none. Shapes may carry "anchor": "B3" | "B3:C4" to be
+    authored in 0..1 units inside that grid cell/range."""
+    shapes = _anchor_shapes(scene, shapes)
     _draw(scene, layer, frame, shapes, force)
     if view == "none":
         return ["drawn"]
