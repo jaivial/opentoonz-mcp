@@ -310,13 +310,20 @@ def edit_shapes(scene: str, layer: str, frame: int, indices: list[int], move: li
 @S.tool
 def trace_to_layer(scene: str, layer: str, image: str, frame: int = 1, box: list[float] | None = None,
                    colors: int = 8, ink: bool = True, ink_layer: str | None = None, min_area: float = 60.0,
-                   simplify: float = 1.5, ink_width: float = 3.0) -> list:
+                   simplify: float = 1.5, ink_width: float = 3.0, mode: str = "fills") -> list:
     """Vectorise a sketch / image into editable vector shapes: k-means colour regions → filled svgpath shapes
     on `layer`, dark edges → ink strokes on `ink_layer` (default: same layer, on top). Layers must exist
-    (add_layer mode=vector). box=[x,y,w,h] on the canvas (default whole camera). Returns a split view."""
+    (add_layer mode=vector). box=[x,y,w,h] on the canvas (default whole camera). Returns a split view.
+    mode="centerline": the image is an ink drawing (dark lines, or opaque lines on transparency); every line
+    becomes one open vector stroke with its measured width (closed outlines stay lines, never filled)."""
     st = S._load_state(scene)
     c = _ctx(scene, "trace_to_layer")
     W, H = c.doc.camera_res()
+    if mode == "centerline":
+        strokes = dk.centerline_strokes(str(Path(image).expanduser()), box or [0, 0, W, H], simplify=simplify)
+        strokes = [dict(s, human=False, shadow=False) for s in strokes]
+        _draw(scene, layer, frame, strokes, True)
+        return _look(scene, frame, "full", note=f"{len(strokes)} centerline strokes")
     t = dk.trace_image(str(Path(image).expanduser()), box or [0, 0, W, H], colors=colors, min_area=min_area,
                        simplify=simplify, ink=ink, ink_width=ink_width)
     fills = [dict(s, stroke=None, stroke_width=0, human=False) for s in t["fills"]]

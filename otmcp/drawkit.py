@@ -366,3 +366,133 @@ def contact_sheet(imgs: list[np.ndarray], labels: list[str], cell: int = 360) ->
         r, c = divmod(i, cols)
         sheet[r * cell:(r + 1) * cell, c * cell:(c + 1) * cell] = t
     return sheet
+
+
+# ------------------------------------------------------------------ centerline vectorization (ink -> strokes)
+def _thin(mask: np.ndarray) -> np.ndarray:
+    """Zhang-Suen thinning, vectorised with numpy. mask: bool HxW -> 1-px skeleton."""
+    img = np.pad(mask.astype(np.uint8), 1)
+    while True:
+        changed = False
+        for step in (0, 1):
+            P = img
+            p2, p3, p4 = P[:-2, 1:-1], P[:-2, 2:], P[1:-1, 2:]
+            p5, p6, p7 = P[2:, 2:], P[2:, 1:-1], P[2:, :-2]
+            p8, p9 = P[1:-1, :-2], P[:-2, :-2]
+            nb = [p2, p3, p4, p5, p6, p7, p8, p9]
+            B = sum(n.astype(np.int32) for n in nb)
+            seq = nb + [p2]
+            A = sum(((seq[i] == 0) & (seq[i + 1] == 1)).astype(np.int32) for i in range(8))
+            c = P[1:-1, 1:-1] == 1
+            if step == 0:
+                m = c & (B >= 2) & (B <= 6) & (A == 1) & ((p2 * p4 * p6) == 0) & ((p4 * p6 * p8) == 0)
+            else:
+                m = c & (B >= 2) & (B <= 6) & (A == 1) & ((p2 * p4 * p8) == 0) & ((p2 * p6 * p8) == 0)
+            if m.any():
+                img[1:-1, 1:-1][m] = 0
+                changed = True
+        if not changed:
+            return img[1:-1, 1:-1].astype(bool)
+
+
+def centerline_strokes(path: str, box: list[float], min_len: float = 3.0, simplify: float = 1.0,
+                       color: str | None = None, width_scale: float = 1.0) -> list[dict]:
+    """Ink drawing (dark lines, or opaque lines on transparency) -> list of open svgpath strokes with a width
+    estimated from the line thickness. Lines stay lines (closed outlines are not filled)."""
+    import cv2
+
+    rgba = (load_rgba(path) * 255).astype(np.uint8)
+    h, w = rgba.shape[:2]
+    if (rgba[..., 3] < 250).mean() > 0.2:   # transparent background: opaque pixels are ink
+        mask = rgba[..., 3] > 20
+    else:
+        mask = cv2.cvtColor(rgba[..., :3], cv2.COLOR_RGB2GRAY) < 110
+    mask = cv2.dilate(cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)), np.ones((2, 2), np.uint8)).astype(bool)
+    dist = cv2.distanceTransform(mask.astype(np.uint8), cv2.DIST_L2, 3)
+    sk = _thin(mask)
+    # remove staircase pixels (a pixel whose two 4-neighbours on an L-corner are both set) so the skeleton is
+    # 8-connected without spurious junctions
+    P = np.pad(sk, 1)
+    c = P[1:-1, 1:-1]
+    n, e, so, wv = P[:-2, 1:-1], P[1:-1, 2:], P[2:, 1:-1], P[1:-1, :-2]
+    ne, se, sw_, nw = P[:-2, 2:], P[2:, 2:], P[2:, :-2], P[:-2, :-2]
+    stair = c & (((n & e) & ~ne) | ((e & so) & ~se) | ((so & wv) & ~sw_) | ((wv & n) & ~nw))
+    sk = sk & ~stair
+    sx, sy, ox, oy = box[2] / w, box[3] / h, box[0], box[1]
+    ys, xs = np.nonzero(sk)
+    pts = set(zip(ys.tolist(), xs.tolist()))
+    N8 = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)]
+    deg = {p: sum((p[0] + dy, p[1] + dx) in pts for dy, dx in N8) for p in pts}
+    seen_edges = set()
+    chains = []
+
+    def walk(a, b):
+        chain = [a, b]
+        seen_edges.add((a, b)); seen_edges.add((b, a))
+        prev, cur = a, b
+        while deg.get(cur, 0) == 2:
+            nxt = [(cur[0] + dy, cur[1] + dx) for dy, dx in N8 if (cur[0] + dy, cur[1] + dx) in pts
+                   and (cur[0] + dy, cur[1] + dx) != prev and ((cur, (cur[0] + dy, cur[1] + dx)) not in seen_edges)]
+            if not nxt:
+                break
+            n = nxt[0]
+            seen_edges.add((cur, n)); seen_edges.add((n, cur))
+            chain.append(n); prev, cur = cur, n
+        return chain
+
+    for p in [q for q in pts if deg[q] != 2] + list(pts):
+        for dy, dx in N8:
+            q = (p[0] + dy, p[1] + dx)
+            if q in pts and (p, q) not in seen_edges:
+                chains.append(walk(p, q))
+    # merge chains meeting at a junction pixel two at a time (continue the straightest pair)
+    chains = [c for c in chains if len(c) >= 2]
+    for _ in range(3):
+        ends = {}
+        for i, ch in enumerate(chains):
+            ends.setdefault(ch[0], []).append((i, 0)); ends.setdefault(ch[-1], []).append((i, 1))
+        used, new = set(), []
+        for i, ch in enumerate(chains):
+            if i in used:
+                continue
+            used.add(i)
+            for _k in range(6):
+                p = ch[-1]
+                cand = [(j, sd) for (j, sd) in ends.get(p, []) if j not in used]
+                if not cand:
+                    break
+                d0 = np.subtract(ch[-1], ch[max(0, len(ch) - 6)])
+                def score(js):
+                    j, sd = js; o = chains[j] if sd == 0 else chains[j][::-1]
+                    d1 = np.subtract(o[min(len(o) - 1, 5)], o[0])
+                    return -float(np.dot(d0, d1) / ((np.linalg.norm(d0) * np.linalg.norm(d1)) + 1e-6))
+                j, sd = sorted(cand, key=score)[0]
+                o = chains[j] if sd == 0 else chains[j][::-1]
+                used.add(j); ch = ch + o[1:]
+            new.append(ch)
+        chains = new
+    out = []
+    col = color
+    for ch in chains:
+        if len(ch) * max(sx, sy) < min_len:
+            continue
+        arr = np.array([[x, y] for y, x in ch], np.float32).reshape(-1, 1, 2)
+        arr = cv2.approxPolyDP(arr, simplify, False).reshape(-1, 2)
+        if len(arr) < 2:
+            continue
+        wpx = float(np.median([dist[y, x] for y, x in ch])) * 2 * (sx + sy) / 2 * width_scale
+        if col is None:
+            yy, xx = ch[len(ch) // 2]
+            r, g, b = rgba[yy, xx, :3]
+            c = "#%02x%02x%02x" % (r, g, b)
+        else:
+            c = col
+        arr = arr.astype(np.float32)
+        ext = max(1.5, wpx / max(sx, sy) * 0.9)   # overlap neighbours so end tapers do not open gaps
+        for i0, i1 in ((0, 1), (-1, -2)):
+            v = arr[i0] - arr[i1]; n = float(np.linalg.norm(v))
+            if n > 1e-3:
+                arr[i0] = arr[i0] + v / n * ext
+        d = "M " + " L ".join(f"{p[0] * sx + ox:.1f} {p[1] * sy + oy:.1f}" for p in arr)
+        out.append({"type": "svgpath", "d": d, "stroke": c, "stroke_width": round(max(1.0, wpx), 2)})
+    return out
