@@ -596,6 +596,63 @@ def _prune_script_logs() -> None:
             shutil.rmtree(d, ignore_errors=True)
 
 
+
+# ---------------------------------------------------------------- fork: headless X display
+# Linux builds of OpenToonz (and tcomposer) need an X display to run scripts, and OpenToonz hangs on exit
+# once the script is done (GL context teardown). Give them a private Xvfb and stop OpenToonz once its
+# output has been quiet for OTMCP_EXIT_IDLE seconds after the plugins loaded.
+def _display_env(env: dict | None = None) -> dict:
+    env = dict(env or os.environ)
+    if os.name == "nt" or os.environ.get("OTMCP_NO_XVFB"):
+        return env
+    disp = os.environ.get("OTMCP_XVFB_DISPLAY", ":93")
+    sock = Path(f"/tmp/.X11-unix/X{disp[1:]}")
+    if not sock.exists() and shutil.which("Xvfb"):
+        subprocess.Popen(["Xvfb", disp, "-screen", "0", "1920x1080x24", "-nolisten", "tcp"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        for _ in range(60):
+            if sock.exists():
+                break
+            time.sleep(0.1)
+    if sock.exists():
+        env["DISPLAY"] = disp
+        env.pop("QT_QPA_PLATFORM", None)
+    return env
+
+
+def _run_opentoonz(argv: list[str], timeout: float) -> tuple[int | None, str, str]:
+    import threading
+    if os.name == "nt":
+        r = subprocess.run(argv, cwd=OT_HOME, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=timeout)
+        return r.returncode, r.stdout or "", r.stderr or ""
+    idle = float(os.environ.get("OTMCP_EXIT_IDLE", "6"))
+    p = subprocess.Popen(argv, cwd=OT_HOME, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                         encoding="utf-8", errors="replace", env=_display_env(), start_new_session=True)
+    buf, st = [], {"last": time.time(), "ready": False}
+
+    def pump():
+        for line in p.stdout:
+            buf.append(line)
+            st["last"] = time.time()
+            if "PluginLoadController::finished" in line:
+                st["ready"] = True
+    threading.Thread(target=pump, daemon=True).start()
+    t0 = time.time()
+    while p.poll() is None:
+        time.sleep(0.3)
+        if st["ready"] and time.time() - st["last"] > idle:
+            os.killpg(p.pid, 9)
+            p.wait()
+            return 0, "".join(buf), ""
+        if time.time() - t0 > timeout:
+            os.killpg(p.pid, 9)
+            p.wait()
+            raise subprocess.TimeoutExpired(argv, timeout, output="".join(buf).encode(), stderr=b"")
+    time.sleep(0.1)
+    return p.returncode, "".join(buf), ""
+
+
 def _run_script(lines: list[str], tag: str) -> dict:
     """Run a toonzscript. The script, stdout, stderr and exit code stay in WORK/logs/<tag>_<ms>_<id>/ so a
     failure can be explained; callers judge success from the files the script writes, not from the exit code."""
@@ -605,9 +662,7 @@ def _run_script(lines: list[str], tag: str) -> dict:
     sp.write_text("\n".join(lines) + "\n", encoding="utf-8")
     t0 = time.time()
     try:
-        r = subprocess.run([str(config.exe("OpenToonz")), str(sp)], cwd=OT_HOME, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=SCRIPT_TIMEOUT)
-        code, out, err = r.returncode, r.stdout or "", r.stderr or ""
+        code, out, err = _run_opentoonz([str(config.exe("OpenToonz")), str(sp)], SCRIPT_TIMEOUT)
     except subprocess.TimeoutExpired as e:  # keep what OpenToonz printed before it hung
         code = None
         out, err = (x.decode("utf-8", "replace") if isinstance(x, bytes) else (x or "") for x in (e.stdout, e.stderr))
@@ -777,7 +832,7 @@ def _tcomposer(scene_file: Path, out_pattern: Path, frame_range: tuple[int, int]
     if shrink > 1:
         cmd += ["-shrink", str(shrink)]
     TMP.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, TEMP=str(TMP), TMP=str(TMP))
+    env = _display_env(dict(os.environ, TEMP=str(TMP), TMP=str(TMP)))
     n = (frame_range[1] - frame_range[0] + 1) if frame_range else 500
     try:
         r = subprocess.run(cmd, cwd=OT_HOME, capture_output=True, text=True, errors="replace", env=env,
@@ -2796,6 +2851,9 @@ def remove_look(scene: str) -> dict:
     n = fxlib.remove(c.doc)
     c.st.pop("look", None)
     return c.commit({"removed_nodes": n})
+
+
+from . import artist as _artist  # noqa: E402,F401  fork: artist tools register on import
 
 
 def main() -> None:
