@@ -290,3 +290,79 @@ def save(path: str | Path, a: np.ndarray) -> str:
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     Path(path).write_bytes(to_png(a))
     return str(path)
+
+
+# ------------------------------------------------------------------ anchors + ids (Code2Video-style visual anchors,
+# CIG-style "judge sees image and program": the render carries the grid cells and the ids of the shapes)
+ROWS = "ABCDEFGHIJKL"
+
+
+def anchor_cell(cell: str, w: int, h: int, cols: int = 6, rows: int = 8) -> tuple[float, float, float, float]:
+    """'B3' -> canvas box (x0, y0, x1, y1) of that cell; 'B3:D4' -> the union box."""
+    if ":" in cell:
+        a, b = cell.split(":")
+        A, B = anchor_cell(a, w, h, cols, rows), anchor_cell(b, w, h, cols, rows)
+        return min(A[0], B[0]), min(A[1], B[1]), max(A[2], B[2]), max(A[3], B[3])
+    r, c = ROWS.index(cell[0].upper()), int(cell[1:]) - 1
+    cw, ch = w / cols, h / rows
+    return c * cw, r * ch, (c + 1) * cw, (r + 1) * ch
+
+
+def anchor_point(cell: str, w: int, h: int, cols: int = 6, rows: int = 8, at: str = "c") -> tuple[float, float]:
+    x0, y0, x1, y1 = anchor_cell(cell, w, h, cols, rows)
+    fx = {"l": 0, "c": .5, "r": 1}[at[-1] if at[-1] in "lcr" else "c"]
+    fy = {"t": 0, "m": .5, "b": 1}[at[0] if at[0] in "tmb" else "m"]
+    return x0 + (x1 - x0) * fx, y0 + (y1 - y0) * fy
+
+
+def overlay_grid(img: np.ndarray, cols: int = 6, rows: int = 8) -> np.ndarray:
+    pil = Image.fromarray((np.clip(img, 0, 1) * 255).astype(np.uint8), "RGBA")
+    dr = ImageDraw.Draw(pil, "RGBA")
+    W, H = pil.size
+    try:
+        f = ImageFont.load_default(size=max(12, W // 60))
+    except TypeError:
+        f = ImageFont.load_default()
+    for c in range(1, cols):
+        dr.line([(c * W / cols, 0), (c * W / cols, H)], fill=(0, 255, 200, 110), width=1)
+    for r in range(1, rows):
+        dr.line([(0, r * H / rows), (W, r * H / rows)], fill=(0, 255, 200, 110), width=1)
+    for r in range(rows):
+        for c in range(cols):
+            dr.text((c * W / cols + 4, r * H / rows + 2), f"{ROWS[r]}{c + 1}", fill=(0, 255, 200, 230), font=f,
+                    stroke_width=2, stroke_fill=(0, 0, 0, 200))
+    return np.asarray(pil).astype(np.float32) / 255.0
+
+
+def overlay_ids(img: np.ndarray, items: list[tuple[str, tuple]], scale: float = 1.0) -> np.ndarray:
+    """items: [(id, bbox canvas px)] -> dashed boxes + id tags, so a critic can name what it sees."""
+    pil = Image.fromarray((np.clip(img, 0, 1) * 255).astype(np.uint8), "RGBA")
+    dr = ImageDraw.Draw(pil, "RGBA")
+    try:
+        f = ImageFont.load_default(size=13)
+    except TypeError:
+        f = ImageFont.load_default()
+    for k, (sid, b) in enumerate(items):
+        x0, y0, x1, y1 = [v * scale for v in b]
+        col = [(255, 80, 80), (80, 200, 255), (255, 210, 60), (160, 255, 120), (230, 120, 255)][k % 5]
+        dr.rectangle([x0, y0, x1, y1], outline=col + (170,), width=1)
+        dr.text((x0 + 2, y0 + 1), sid, fill=col + (255,), font=f, stroke_width=2, stroke_fill=(0, 0, 0, 220))
+    return np.asarray(pil).astype(np.float32) / 255.0
+
+
+def contact_sheet(imgs: list[np.ndarray], labels: list[str], cell: int = 360) -> np.ndarray:
+    """Best-of-N: variants side by side, each labelled, for a judge to pick."""
+    tiles = []
+    for im, lb in zip(imgs, labels):
+        k = cell / max(im.shape[:2])
+        t = fit(im, max(1, int(im.shape[1] * k)), max(1, int(im.shape[0] * k)))
+        pad = np.ones((cell, cell, 4), np.float32)
+        pad[:t.shape[0], :t.shape[1]] = t
+        tiles.append(label(pad, lb))
+    cols = min(4, len(tiles))
+    rows = (len(tiles) + cols - 1) // cols
+    sheet = np.ones((rows * cell, cols * cell, 4), np.float32)
+    for i, t in enumerate(tiles):
+        r, c = divmod(i, cols)
+        sheet[r * cell:(r + 1) * cell, c * cell:(c + 1) * cell] = t
+    return sheet
